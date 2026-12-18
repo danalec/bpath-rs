@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-check-and-test:
+    name: Rust fmt, clippy & test (${{ matrix.label }})
+    if: github.event_name != 'pull_request' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+    timeout-minutes: 20
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ubuntu-latest
+            runner: ubuntu-24.04
+          - label: macos-latest
+            runner: macos-15-intel
+          - label: windows-latest
+            runner: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-none, aarch64-unknown-none
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.runner }}
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (-D warnings, bare-metal no_std, ARM64 NEON, default & petgraph features)
+        shell: bash
+        run: |
+          for pkg in bpath bpath-simd; do
+            cargo check --package "$pkg" --no-default-features --target x86_64-unknown-none
+            cargo check --package "$pkg" --no-default-features --target aarch64-unknown-none
+            RUSTFLAGS="-C target-feature=+neon" cargo check --package "$pkg" --no-default-features --target aarch64-unknown-none
+            cargo clippy --package "$pkg" --no-default-features -- -D warnings
+          done
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --features bpath/petgraph,bpath-simd/petgraph -- -D warnings
+
+      - name: Run unit & multi-kernel integration tests
+        shell: bash
+        run: |
+          for pkg in bpath bpath-simd; do
+            cargo test --package "$pkg" --no-default-features
+          done
+          cargo test --workspace --features bpath/petgraph,bpath-simd/petgraph
+
+      - name: Build docs & bench targets
+        shell: bash
+        run: |
+          cargo doc --workspace --no-deps --features bpath/petgraph,bpath-simd/petgraph
+          for pkg in bpath bpath-simd; do
+            cargo check --package "$pkg" --bench vs_petgraph --features petgraph
+          done

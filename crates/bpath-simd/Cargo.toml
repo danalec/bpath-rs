@@ -1,0 +1,28 @@
+[package]
+name = "bpath-simd"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Adaptive runtime SIMD auto-detecting variant of bpath (AVX-512 -> AVX2 -> SSE2/NEON -> SWAR): span-independent, exact #![no_std] bounded multi-source shortest-path engine"
+keywords = ["shortest-path", "dijkstra", "graph", "radix-heap", "simd"]
+categories = ["algorithms", "data-structures", "no-std", "science"]
+readme = "../../README.md"
+
+[features]
+default = ["std"]
+std = []
+petgraph = ["std", "dep:petgraph"]
+
+[dependencies]
+petgraph = { version = "0.8", optional = true }
+
+[dev-dependencies]
+petgraph = "0.8"
+
+[[bench]]
+name = "vs_petgraph"
+harness = false

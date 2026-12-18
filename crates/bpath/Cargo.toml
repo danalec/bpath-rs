@@ -1,0 +1,28 @@
+[package]
+name = "bpath"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Span-independent, exact bounded multi-source shortest-path engine (2-level bitmap Dial ring + IEEE-754 Base-16/Base-2 Radix Heap + O(|V_B| + |E_B|) generation-stamped sparse queries)"
+keywords = ["shortest-path", "dijkstra", "graph", "radix-heap", "isochrone"]
+categories = ["algorithms", "data-structures", "no-std", "science"]
+readme = "../../README.md"
+
+[features]
+default = ["std"]
+std = []
+petgraph = ["std", "dep:petgraph"]
+
+[dependencies]
+petgraph = { version = "0.8", optional = true }
+
+[dev-dependencies]
+petgraph = "0.8"
+
+[[bench]]
+name = "vs_petgraph"
+harness = false
