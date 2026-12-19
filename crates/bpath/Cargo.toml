@@ -7,10 +7,14 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Span-independent, exact bounded multi-source shortest-path engine (2-level bitmap Dial ring + IEEE-754 Base-16/Base-2 Radix Heap + O(|V_B| + |E_B|) generation-stamped sparse queries)"
-keywords = ["shortest-path", "dijkstra", "graph", "radix-heap", "isochrone"]
+documentation = "https://docs.rs/bpath"
+description = "Span-independent, exact #![no_std] shortest-path engine: Dial ring, IEEE-754 Radix Heap, ALT/bidirectional search, FIFO time-dependent & turn routing, and 8-byte/arc f32 compact mode"
+keywords = ["shortest-path", "dijkstra", "astar", "graph", "no-std"]
 categories = ["algorithms", "data-structures", "no-std", "science"]
 readme = "../../README.md"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["std"]

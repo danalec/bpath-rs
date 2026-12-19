@@ -7,10 +7,14 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Adaptive runtime SIMD auto-detecting variant of bpath (AVX-512 -> AVX2 -> SSE2/NEON -> SWAR): span-independent, exact #![no_std] bounded multi-source shortest-path engine"
-keywords = ["shortest-path", "dijkstra", "graph", "radix-heap", "simd"]
+documentation = "https://docs.rs/bpath-simd"
+description = "Runtime SIMD auto-detecting variant of bpath (AVX-512 -> AVX2 -> SSE2/NEON -> SWAR): exact #![no_std] shortest paths, ALT/bidirectional search, FIFO time-dependent & turn routing, 8B/arc f32 mode"
+keywords = ["shortest-path", "dijkstra", "astar", "graph", "simd"]
 categories = ["algorithms", "data-structures", "no-std", "science"]
 readme = "../../README.md"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["std"]

@@ -8,6 +8,7 @@ on:
   schedule:
     - cron: '29 4 * * 1'
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   actions: read
@@ -15,8 +16,8 @@ permissions:
   security-events: write
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: codeql-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   analyze:
@@ -24,6 +25,10 @@ jobs:
     if: github.event_name != 'pull_request' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
     timeout-minutes: 25
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -37,9 +42,37 @@ jobs:
           languages: rust
 
       - name: Build Rust workspace for CodeQL
-        run: cargo build --workspace --features bpath/petgraph
+        run: cargo build --workspace --all-targets --features bpath/petgraph,bpath-simd/petgraph
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
         with:
           category: "/language:rust"
+          output: codeql-results
+
+      - name: Gate on zero CodeQL findings
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob, json, sys
+          files = sorted(glob.glob("codeql-results/*.sarif"))
+          if not files:
+              sys.exit("No CodeQL SARIF output produced")
+          findings = []
+          for path in files:
+              with open(path, encoding="utf-8") as f:
+                  sarif = json.load(f)
+              for run in sarif.get("runs", []):
+                  for res in run.get("results", []):
+                      lvl = res.get("level", "warning")
+                      if lvl in ("error", "warning"):
+                          rule = res.get("ruleId", "unknown")
+                          msg = res.get("message", {}).get("text", "")
+                          findings.append(f"[{lvl}] {rule}: {msg}")
+          if findings:
+              print(f"CodeQL reported {len(findings)} finding(s):", file=sys.stderr)
+              for line in findings:
+                  print("  -", line, file=sys.stderr)
+              sys.exit(1)
+          print(f"CodeQL gate passed: 0 error/warning findings across {len(files)} SARIF file(s).")
+          PY

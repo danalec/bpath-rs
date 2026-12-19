@@ -4,25 +4,80 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      yank_version:
+        description: 'Optional version to yank on crates.io across workspace crates (leave empty for publish)'
+        required: false
+        default: ''
+        type: string
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: publish-${{ github.ref }}-${{ github.event.inputs.yank_version || 'release' }}
   cancel-in-progress: false
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
+  yank-crates:
+    name: Yank crates (crates.io)
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.yank_version != ''
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      YANK_VER: ${{ github.event.inputs.yank_version }}
+    steps:
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Yank version across workspace crates on crates.io
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "${YANK_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid SemVer version: ${YANK_VER}" >&2
+            exit 1
+          fi
+          if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret not configured." >&2
+            exit 1
+          fi
+          for pkg in bpath bpath-simd; do
+            if curl -fsSL -A "bpath-rs-ci" "https://crates.io/api/v1/crates/${pkg}/${YANK_VER}" | python3 -c "import json,sys; sys.exit(0 if json.load(sys.stdin).get('version', {}).get('yanked') is True else 1)" >/dev/null 2>&1; then
+              echo "${pkg} ${YANK_VER} is already yanked on crates.io."
+            else
+              cargo yank --version "${YANK_VER}" "${pkg}"
+            fi
+          done
+
+  codeql:
+    name: CodeQL security gate
+    if: "!(github.event_name == 'workflow_dispatch' && github.event.inputs.yank_version != '')"
+    uses: ./.github/workflows/codeql.yml
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+
+  ci:
+    name: Cross-platform CI gate
+    if: "!(github.event_name == 'workflow_dispatch' && github.event.inputs.yank_version != '')"
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   publish-crates:
     name: Publish crates (crates.io)
+    if: "!(github.event_name == 'workflow_dispatch' && github.event.inputs.yank_version != '')"
+    needs: [codeql, ci]
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     env:
+      CARGO_TERM_COLOR: always
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
       - uses: actions/checkout@v7
@@ -38,7 +93,7 @@ jobs:
         with:
           key: ubuntu-24.04
 
-      - name: Verify fmt, clippy, no_std & tests before publish
+      - name: Verify fmt, clippy, docs, no_std & tests before publish
         shell: bash
         run: |
           cargo fmt --all -- --check
@@ -46,9 +101,12 @@ jobs:
             cargo check --package "$pkg" --no-default-features --target x86_64-unknown-none
             cargo check --package "$pkg" --no-default-features --target aarch64-unknown-none
             RUSTFLAGS="-C target-feature=+neon" cargo check --package "$pkg" --no-default-features --target aarch64-unknown-none
+            cargo clippy --package "$pkg" --no-default-features -- -D warnings
             cargo test --package "$pkg" --no-default-features
           done
+          cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy --workspace --all-targets --features bpath/petgraph,bpath-simd/petgraph -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --features bpath/petgraph,bpath-simd/petgraph
           cargo test --workspace --features bpath/petgraph,bpath-simd/petgraph
 
       - name: Publish workspace crates to crates.io
@@ -66,3 +124,68 @@ jobs:
               cargo publish -p "${pkg}"
             fi
           done
+
+  github-release:
+    name: Create GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: publish-crates
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Publish GitHub Release
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; skipping."
+            exit 0
+          fi
+          NOTES_FILE="$(mktemp)"
+          cat > "${NOTES_FILE}" <<EOF
+          Span-independent, exact \`#![no_std]\` shortest-path engine in Rust across two drop-in crates (\`bpath\` and \`bpath-simd\`): multi-source \`Dial2\` / IEEE-754 \`Radix16\`, goal-directed \`ALT\` & bidirectional search, FIFO time-dependent & turn-restricted routing, and 8-byte/arc \`f32\` \`CompactGraph\`.
+
+          ### Quick Install
+
+          | Platform | Recommended (one-click download or command) | Notes |
+          | --- | --- | --- |
+          | **Rust (Adaptive Auto-SIMD)** | \`cargo add bpath-simd\` · **[crates.io/crates/bpath-simd](https://crates.io/crates/bpath-simd)** · [docs.rs](https://docs.rs/bpath-simd) | Auto-detects \`AVX-512\` → \`AVX2\` → \`SSE2\` / \`NEON\` → \`SWAR\` at runtime (\`MSRV 1.89\`, \`#![no_std]\`) |
+          | **Rust (Portable \`#![no_std]\`)** | \`cargo add bpath\` · **[crates.io/crates/bpath](https://crates.io/crates/bpath)** · [docs.rs](https://docs.rs/bpath) | Portable 64-bit \`SWAR\` + \`SSE2\` / \`NEON\` with zero \`AVX2\`/\`AVX-512\` (\`MSRV 1.75\`, \`#![no_std]\`) |
+          | **Source Archives** | **[Download Tarball (.tar.gz)](https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.tar.gz)** · [ZIP (.zip)](https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.zip) | Full workspace source, oracle fuzz tests, and bare-metal benchmark suite |
+
+          <details>
+          <summary>All standalone archives, crates.io packages, v${VER} features, and bare-metal CachyOS benchmarks</summary>
+
+          #### Crates & Optional Features
+
+          - \`bpath-simd = "${VER}"\` ([crates.io](https://crates.io/crates/bpath-simd) · [docs.rs](https://docs.rs/bpath-simd)) — \`detected_kernel()\` + \`Kernel::{Auto, Scalar, Swar, SwarPipe, Simd128, Avx2, Avx512}\` (\`MSRV 1.89\`); \`#![no_std]\` via \`default-features = false\`, optional \`features = ["petgraph"]\`
+          - \`bpath = "${VER}"\` ([crates.io](https://crates.io/crates/bpath) · [docs.rs](https://docs.rs/bpath)) — \`Kernel::{Auto, Scalar, Swar, SwarPipe, Simd128}\` (\`MSRV 1.75\`); \`#![no_std]\` via \`default-features = false\`, optional \`features = ["petgraph"]\`
+
+          #### What's New in \`v${VER}\`
+
+          - **Goal-Directed Search (\`BiCsrGraph\`, \`Landmarks\`, \`ALT\`, Bidirectional \`Dial2\` & \`Bi-ALT\`, \`A*\`)**: peripheral farthest-point landmark precomputation with disconnected-component consistency guarantees, fused single-pass SIMD \`(h_f, h_b)\` lower bounds, and sublinear generation-stamped bidirectional \`u32\` \`Dial2\`.
+          - **Real-World Road-Network Routing**: validated periodic FIFO \`PiecewiseLinearProfile\` (\`solve_time_dependent\`, \`shortest_path_time_dependent\`) and zero-line-graph CSR arc-state turn restrictions/penalties (\`TurnRule\`, \`TurnTable\`, \`shortest_path_with_turns\`).
+          - **Continental 8-Byte/Arc \`f32\` Compact Mode (\`CompactGraph\`, \`CompactWorkspace\`)**: \`50%\` less arc RAM (\`8 B/arc\` SWAR \`u64\`), \`Radix16F32\` (128 buckets in 2 registers) + \`Dial2\` \`u32\` with 8-wide SIMD \`u32 -> f32\` write-out, \`solve_compact\`, \`sssp_compact\`, \`driving_distance_compact\`, \`voronoi_compact\`, and \`shortest_path_compact\`.
+          - **Expanded \`petgraph_ext\` & Hardening**: \`bi_csr_from_petgraph\`, \`shortest_path_petgraph\`, \`astar_petgraph\`, checked \`u32\` index conversions, panic-free output-buffer validation, zero-collision generation-stamp workspace resize, and \`<= 2 MiB\` initial \`Dial2\` arenas.
+
+          #### Bare-Metal CachyOS Highlights (AMD Ryzen 7 255 Zen 4, \`taskset -c 2\`, \`500K\` Road Grid \`~2M\` Arcs)
+
+          - **Full-Diagonal P2P (\`0 -> 499,999\`)**: \`ALT(16) = 0.107 ms\` / \`Bi-ALT(16) = 0.130 ms\` vs. \`petgraph = 105.88 ms\` (**\`992x\` faster**) · unidirectional \`shortest_path\` (\`Dial2 u32\`): \`21.78 ms\` (**\`4.9x\` faster** than \`petgraph\`)
+          - **Interior Corridor P2P (\`300\`-hop)**: \`ALT(16) = 0.488 ms\` (**\`114x\` vs. \`petgraph\`**) · \`Bidirectional Dial2 = 5.48 ms\` (**\`10.1x\` vs. \`petgraph\`**)
+          - **\`CompactGraph\` (\`8 B/arc f32\`, \`17.14 MiB\` vs. \`32.38 MiB\`, \`-47.1%\` CSR RAM)**: unbounded SSSP \`unif = 33.93 ms\` vs. \`f64 45.77 ms\` (**\`1.35x\` faster at half the RAM**) · \`driving_distance_compact\` (\`1,826\` settled) = **\`0.021 ms\`**
+          - **Urban \`50\`-hop Real-World Routing**: FIFO Time-Dependent P2P = **\`0.255 ms\`** · Turn-Restricted Arc-State P2P = **\`0.552 ms\`**
+
+          </details>
+          EOF
+          sed -i 's/^          //' "${NOTES_FILE}"
+          gh release create "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "bpath-rs ${TAG}" \
+            --notes-file "${NOTES_FILE}"

@@ -202,34 +202,52 @@ impl CsrGraph {
         Self::build_validated(n, offset, edges)
     }
 
+    #[must_use]
     #[inline]
     pub fn num_nodes(&self) -> u32 {
         self.n
     }
+    #[must_use]
     #[inline]
     pub fn num_arcs(&self) -> usize {
         self.edges.len()
     }
+    #[must_use]
     #[inline]
     pub fn neighbors(&self, u: u32) -> &[Edge] {
         &self.edges[self.arc_range(u)]
     }
+    #[must_use]
     #[inline]
     pub fn arc_range(&self, u: u32) -> core::ops::Range<usize> {
         (self.offset[u as usize] as usize)..(self.offset[u as usize + 1] as usize)
     }
+    #[must_use]
+    #[inline]
+    pub fn offsets(&self) -> &[u32] {
+        &self.offset
+    }
+    #[must_use]
+    #[inline]
+    pub fn edges(&self) -> &[Edge] {
+        &self.edges
+    }
+    #[must_use]
     #[inline]
     pub fn max_weight(&self) -> f64 {
         self.max_w
     }
+    #[must_use]
     #[inline]
     pub fn min_positive_weight(&self) -> f64 {
         self.min_pos_w
     }
+    #[must_use]
     #[inline]
     pub fn mean_weight(&self) -> f64 {
         self.mean_weight
     }
+    #[must_use]
     #[inline]
     pub fn all_integer_weights(&self) -> bool {
         self.all_int

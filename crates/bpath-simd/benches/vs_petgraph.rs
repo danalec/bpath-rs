@@ -1,6 +1,9 @@
 use bpath_simd::{
-    detected_kernel, driving_distance, query_sparse, shortest_path, solve, CsrGraph, Executor,
-    Kernel, Options, SettledEntry, Workspace,
+    detected_kernel, driving_distance, driving_distance_compact, query_sparse, shortest_path,
+    shortest_path_alt, shortest_path_bidirectional, shortest_path_bidirectional_alt,
+    shortest_path_compact, shortest_path_time_dependent, shortest_path_with_turns, solve,
+    solve_compact, BiCsrGraph, CompactGraph, CompactWorkspace, CsrGraph, Executor, Kernel,
+    Landmarks, Options, PiecewiseLinearProfile, SettledEntry, TurnRule, TurnTable, Workspace,
 };
 use petgraph::algo::dijkstra as pg_dijkstra;
 use petgraph::graph::DiGraph;
@@ -561,6 +564,10 @@ fn main() {
         Kernel::Avx2.is_supported(),
         Kernel::Avx512.is_supported()
     );
+    if std::env::args().any(|a| a == "--v02") {
+        bench_breakthroughs_500k();
+        return;
+    }
     bench_workload(
         "Road Grid 250K (int [1..100])",
         500,
@@ -634,5 +641,211 @@ fn main() {
         WeightRegime::UniformFloat100,
         80.0,
         5,
+    );
+    bench_breakthroughs_500k();
+}
+
+fn bench_breakthroughs_500k() {
+    println!("\n=== v0.2 Breakthroughs on 500K Road Grid (1000x500, ~2M arcs) ===");
+    let (csr_int, pg_int) = build_grid_both(1000, 500, WeightRegime::Int100);
+    let (csr_flt, _) = build_grid_both(1000, 500, WeightRegime::UniformFloat100);
+    let bi = BiCsrGraph::from_csr(csr_int.clone());
+    let mut ws = Workspace::with_capacity(500_000);
+    let lm = Landmarks::build(&mut ws, &bi, 16).unwrap();
+
+    for (label, start, goal) in [
+        (
+            "500K Interior Corridor (350,250->650,250)",
+            250 * 1000 + 350,
+            250 * 1000 + 650,
+        ),
+        (
+            "500K Full-Diagonal P2P (0 -> 499999)     ",
+            0u32,
+            500_000 - 1,
+        ),
+    ] {
+        let start_pg = petgraph::graph::NodeIndex::new(start as usize);
+        let goal_pg = petgraph::graph::NodeIndex::new(goal as usize);
+
+        let mut t_pg = Vec::with_capacity(5);
+        let mut ref_d = 0.0;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let pm = pg_dijkstra(&pg_int, start_pg, Some(goal_pg), |e| *e.weight());
+            ref_d = pm[&goal_pg];
+            t_pg.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let mut t_uni = Vec::with_capacity(7);
+        for _ in 0..7 {
+            let t0 = Instant::now();
+            let (d, _) = shortest_path(&mut ws, &csr_int, start, goal)
+                .unwrap()
+                .unwrap();
+            assert!((d - ref_d).abs() < 1e-9);
+            t_uni.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let mut t_bi = Vec::with_capacity(7);
+        for _ in 0..7 {
+            let t0 = Instant::now();
+            let (d, _) = shortest_path_bidirectional(&mut ws, &bi, start, goal)
+                .unwrap()
+                .unwrap();
+            assert!((d - ref_d).abs() < 1e-9);
+            t_bi.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let mut t_alt = Vec::with_capacity(15);
+        for _ in 0..15 {
+            let t0 = Instant::now();
+            let (d, _) = shortest_path_alt(&mut ws, &csr_int, &lm, start, goal)
+                .unwrap()
+                .unwrap();
+            assert!((d - ref_d).abs() < 1e-9);
+            t_alt.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let mut t_bi_alt = Vec::with_capacity(15);
+        for _ in 0..15 {
+            let t0 = Instant::now();
+            let (d, _) = shortest_path_bidirectional_alt(&mut ws, &bi, &lm, start, goal)
+                .unwrap()
+                .unwrap();
+            assert!((d - ref_d).abs() < 1e-9);
+            t_bi_alt.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let (m_pg, m_uni, m_bi, m_alt, m_bi_alt) = (
+            median(t_pg),
+            median(t_uni),
+            median(t_bi),
+            median(t_alt),
+            median(t_bi_alt),
+        );
+        let best_alt = m_alt.min(m_bi_alt);
+        println!(
+            "{label} | petgraph={m_pg:6.2} ms | uni={m_uni:6.2} ms | bidir={m_bi:6.2} ms | ALT(16)={m_alt:6.3} ms | Bi-ALT(16)={m_bi_alt:6.3} ms ({:.1}x vs petgraph, {:.1}x vs uni)",
+            m_pg / best_alt.max(1e-6),
+            m_uni / best_alt.max(1e-6),
+        );
+    }
+
+    // CompactGraph 8B/arc f32 SSSP benchmark
+    let gc_int = CompactGraph::from_csr(&csr_int).unwrap();
+    let gc_flt = CompactGraph::from_csr(&csr_flt).unwrap();
+    let mut wsc = CompactWorkspace::with_capacity(500_000);
+    let mut dc = vec![f32::INFINITY; 500_000];
+    let src = 250 * 1000 + 500;
+
+    let mut tc_int = Vec::with_capacity(9);
+    let mut t64_int = Vec::with_capacity(9);
+    let mut d64 = vec![f64::INFINITY; 500_000];
+    for _ in 0..9 {
+        let t0 = Instant::now();
+        solve_compact(&mut wsc, &gc_int, &[src], &mut dc, None).unwrap();
+        tc_int.push(t0.elapsed().as_secs_f64() * 1000.0);
+        let t0 = Instant::now();
+        solve(
+            &mut ws,
+            &csr_int,
+            &[src],
+            None,
+            &Options::default(),
+            &mut d64,
+            None,
+            None,
+        )
+        .unwrap();
+        t64_int.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let mut tc_flt = Vec::with_capacity(9);
+    let mut t64_flt = Vec::with_capacity(9);
+    for _ in 0..9 {
+        let t0 = Instant::now();
+        solve_compact(&mut wsc, &gc_flt, &[src], &mut dc, None).unwrap();
+        tc_flt.push(t0.elapsed().as_secs_f64() * 1000.0);
+        let t0 = Instant::now();
+        solve(
+            &mut ws,
+            &csr_flt,
+            &[src],
+            None,
+            &Options::default(),
+            &mut d64,
+            None,
+            None,
+        )
+        .unwrap();
+        t64_flt.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let csr_flt_bytes = csr_flt.offsets().len() * 4 + csr_flt.edges().len() * 16;
+    println!(
+        "500K CompactGraph (8B/arc f32)       | RAM={:.2} MiB vs CsrGraph {:.2} MiB (-{:.1}%) | SSSP int={:5.2} ms (vs f64 {:5.2} ms) | SSSP unif-f32={:5.2} ms (vs f64 {:5.2} ms)",
+        gc_flt.memory_bytes() as f64 / (1024.0 * 1024.0),
+        csr_flt_bytes as f64 / (1024.0 * 1024.0),
+        (1.0 - (gc_flt.memory_bytes() as f64 / csr_flt_bytes as f64)) * 100.0,
+        median(tc_int),
+        median(t64_int),
+        median(tc_flt),
+        median(t64_flt),
+    );
+
+    let mut c_iso = Vec::new();
+    let mut tc_iso = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let t0 = Instant::now();
+        driving_distance_compact(&mut wsc, &gc_int, &[src], 900.0, &mut c_iso).unwrap();
+        tc_iso.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let mut tc_p2p = Vec::with_capacity(11);
+    for _ in 0..11 {
+        let t0 = Instant::now();
+        let _ = shortest_path_compact(&mut wsc, &gc_int, 0, 500_000 - 1)
+            .unwrap()
+            .unwrap();
+        tc_p2p.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    println!(
+        "500K CompactGraph Sublinear Sparse   | driving_distance_compact({} settled)={:6.3} ms | shortest_path_compact(0->499999)={:5.2} ms",
+        c_iso.len(),
+        median(tc_iso),
+        median(tc_p2p),
+    );
+
+    // 50-hop urban FIFO time-dependent & turn-restricted P2P
+    let u_start = 250 * 1000 + 500;
+    let u_goal = (250 + 25) * 1000 + (500 + 25);
+    let profile =
+        PiecewiseLinearProfile::new([(0.0, 1.0), (8.0, 1.8), (20.0, 1.2)], Some(24.0)).unwrap();
+    let edges = csr_int.edges();
+    let mut t_td = Vec::with_capacity(15);
+    for _ in 0..15 {
+        let t0 = Instant::now();
+        let _ = shortest_path_time_dependent(&mut ws, &csr_int, u_start, u_goal, 7.5, |ei, dt| {
+            edges[ei].w * profile.eval(dt * 0.001)
+        })
+        .unwrap()
+        .unwrap();
+        t_td.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let turns = TurnTable::new(
+        [TurnRule::forbidden(u_start, u_start + 1, u_start + 1001)],
+        f64::INFINITY,
+    )
+    .unwrap();
+    let mut t_tr = Vec::with_capacity(15);
+    for _ in 0..15 {
+        let t0 = Instant::now();
+        let _ = shortest_path_with_turns(&mut ws, &csr_int, &turns, u_start, u_goal)
+            .unwrap()
+            .unwrap();
+        t_tr.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    println!(
+        "500K Urban 50-hop Real-World Routing | FIFO Time-Dependent P2P={:6.3} ms | Turn-Restricted Arc-State P2P={:6.3} ms",
+        median(t_td),
+        median(t_tr),
     );
 }

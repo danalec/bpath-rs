@@ -677,7 +677,7 @@ fn run_dial_u32_dense<const K: u8, const HAS_PR: bool, const HAS_RT: bool>(
         }
     }
 
-    ws.dial2.prepare(cfg.ring_size, g.num_arcs() + n + 16);
+    ws.dial2.prepare(cfg.ring_size, n.clamp(4096, 1 << 18));
     ws.seed_buf.clear();
     for (i, &s) in seeds.iter().enumerate() {
         let d0 = seed_d.map_or(0.0, |sd| sd[i]);
@@ -956,7 +956,7 @@ fn run_general<S: State, const SIGNED: bool, const FAST: bool, const K: u8>(
         }
         Executor::Dial2 => {
             let scale_f = cfg.scale as f64;
-            let reserve = if FAST { g.num_arcs() + n + 16 } else { 1024 };
+            let reserve = if FAST { n.clamp(4096, 1 << 18) } else { 1024 };
             ws.dial2.prepare(cfg.ring_size, reserve);
             ws.seed_buf.clear();
             for (i, &s) in seeds.iter().enumerate() {
@@ -1172,12 +1172,18 @@ pub fn solve(
     mut root_out: Option<&mut [u32]>,
 ) -> Result<SolveResult, BpathError> {
     let n = g.num_nodes() as usize;
-    assert!(d_out.len() >= n, "d_out must have length >= g.num_nodes()");
+    if d_out.len() < n {
+        return Err(BpathError::VertexOutOfBounds);
+    }
     if let Some(p) = &pr_out {
-        assert!(p.len() >= n, "pr_out too short");
+        if p.len() < n {
+            return Err(BpathError::VertexOutOfBounds);
+        }
     }
     if let Some(r) = &root_out {
-        assert!(r.len() >= n, "root_out too short");
+        if r.len() < n {
+            return Err(BpathError::VertexOutOfBounds);
+        }
     }
 
     let cfg = validate_and_select(ws, g, seeds, seed_d, opts, false)?;
@@ -1353,8 +1359,24 @@ pub fn shortest_path(
     start: u32,
     goal: u32,
 ) -> Result<Option<(f64, Vec<u32>)>, BpathError> {
-    if start == goal && start < g.num_nodes() {
+    let n = g.num_nodes();
+    if start >= n {
+        return Err(BpathError::BadSource(start));
+    }
+    if goal >= n {
+        return Err(BpathError::BadTarget(goal));
+    }
+    if start == goal {
         return Ok(Some((0.0, vec![start])));
+    }
+    let nu = n as usize;
+    if g.all_int
+        && g.dial_ring_ok
+        && g.dial_scale == 1
+        && !g.nbr_vw.is_empty()
+        && (nu as u64).saturating_mul(g.max_w as u64) < (u32::MAX as u64)
+    {
+        return Ok(shortest_path_dial_u32(ws, g, start, goal));
     }
     let targets = [goal];
     query_sparse_inner(
@@ -1383,6 +1405,87 @@ pub fn shortest_path(
     }
     path.reverse();
     Ok(Some((total, path)))
+}
+
+fn shortest_path_dial_u32(
+    ws: &mut Workspace,
+    g: &CsrGraph,
+    start: u32,
+    goal: u32,
+) -> Option<(f64, Vec<u32>)> {
+    let nu = g.num_nodes() as usize;
+    ws.ensure_capacity(nu);
+    let Workspace { bi_sp, dial2, .. } = ws;
+    let b_gen = bi_sp.next_gen(nu);
+    dial2.prepare(g.dial_ring_size, 4096);
+
+    let si = start as usize;
+    bi_sp.stamp[si] = b_gen;
+    bi_sp.root[si] = 0;
+    bi_sp.pr[si] = NO_NODE;
+    dial2.cur_q = 0;
+    dial2.push_unchecked(start, 0);
+
+    let mask = dial2.ring_mask();
+    let mut cur_q = 0u64;
+    let mut found_d: Option<u32> = None;
+
+    'outer: loop {
+        let slot = (cur_q as usize) & mask;
+        let du = cur_q as u32;
+        while let Some(u) = dial2.pop_slot(slot) {
+            let ui = u as usize;
+            unsafe {
+                if *bi_sp.root.get_unchecked(ui) != du {
+                    continue;
+                }
+                if u == goal {
+                    found_d = Some(du);
+                    break 'outer;
+                }
+                let mut ei = *g.offset.get_unchecked(ui) as usize;
+                let e_end = *g.offset.get_unchecked(ui + 1) as usize;
+                while ei < e_end {
+                    let vw = *g.nbr_vw.get_unchecked(ei);
+                    let (v, nd) = (vw as u32, du + (vw >> 32) as u32);
+                    let vi = v as usize;
+                    if *bi_sp.stamp.get_unchecked(vi) != b_gen || nd < *bi_sp.root.get_unchecked(vi)
+                    {
+                        *bi_sp.stamp.get_unchecked_mut(vi) = b_gen;
+                        *bi_sp.root.get_unchecked_mut(vi) = nd;
+                        *bi_sp.pr.get_unchecked_mut(vi) = u;
+                        dial2.push_unchecked(v, nd as u64);
+                    }
+                    ei += 1;
+                }
+            }
+        }
+        dial2.clear_slot_occ(slot);
+        match dial2.next_occupied_q::<K_SIMD128>(slot) {
+            Some(nq) => {
+                cur_q = nq;
+                dial2.cur_q = nq;
+            }
+            None => break,
+        }
+    }
+
+    dial2.cleanup();
+    let total = found_d?;
+    let mut path = Vec::new();
+    let mut cur = goal;
+    loop {
+        path.push(cur);
+        if cur == start {
+            break;
+        }
+        cur = bi_sp.pr[cur as usize];
+        if cur == NO_NODE {
+            break;
+        }
+    }
+    path.reverse();
+    Some((total as f64, path))
 }
 
 pub fn voronoi(

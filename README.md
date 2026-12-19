@@ -10,7 +10,7 @@
 
 ## Workspace Crates
 
-Both crates expose **the exact same drop-in `#![no_std]` public API** (`CsrGraph`, `Edge`, `Workspace`, `Options`, `Executor`, `Kernel`, `solve`, `query_sparse`, `sssp`, `driving_distance`, `shortest_path`, `voronoi`, and optional `petgraph_ext`):
+Both crates expose **the exact same drop-in `#![no_std]` public API** (`CsrGraph`, `BiCsrGraph`, `Landmarks`, `CompactGraph`, `CompactWorkspace`, `CompactSettledEntry`, `PiecewiseLinearProfile`, `TurnRule`, `TurnTable`, `Edge`, `Workspace`, `Options`, `Executor`, `Kernel`, `solve`, `query_sparse`, `sssp`, `driving_distance`, `shortest_path`, `shortest_path_astar`, `shortest_path_bidirectional`, `shortest_path_alt`, `shortest_path_bidirectional_alt`, `solve_time_dependent`, `shortest_path_time_dependent`, `shortest_path_with_turns`, `solve_compact`, `sssp_compact`, `driving_distance_compact`, `voronoi_compact`, `shortest_path_compact`, `voronoi`, and optional `petgraph_ext`):
 
 | Crate | Path | MSRV | Target Instruction Sets | Role |
 | --- | --- | :---: | --- | --- |
@@ -50,7 +50,18 @@ Measured bare-metal on CachyOS (`Linux 7.3.8-1-cachyos`, AMD Ryzen 7 255 Zen 4, 
 | **Random 500K** ($m = 5n$, int `[1..100]`) | `500K / 2.5M` | `dial2` | `78.60 ms` | **`44.69 ms`** | `49.85 ms` | `44.80 ms` | `74.39 ms` (**`1.66×`**) | `233.58 ms` (**`5.23×`**) | `425.26 ms` (**`9.51×`**) | **`<0.001 ms`** (`20` nodes) |
 | **Random 500K** ($m = 5n$, unif `[0, 100)`) | `500K / 2.5M` | `radix16` | `77.63 ms` | `75.52 ms` | `75.32 ms` | **`75.19 ms`** | `88.77 ms` (**`1.18×`**) | `300.36 ms` (**`3.99×`**) | `635.16 ms` (**`8.45×`**) | **`0.002 ms`** (`57` nodes) |
 
-- **Point-to-point `shortest_path` (500K int, 50-hop):** **`0.079 ms`** vs. `petgraph::algo::dijkstra(..., Some(goal))` **`0.51 ms`** (**`6.4×` faster**), using $O(\text{path})$ workspace reconstruction without $O(n)$ buffer scans.
+- **Point-to-point `shortest_path` (500K int, 50-hop):** **`0.078 ms`** vs. `petgraph::algo::dijkstra(..., Some(goal))` **`0.52 ms`** (**`6.6×` faster**), using $O(\text{path})$ workspace reconstruction without $O(n)$ buffer scans.
+
+### Goal-Directed Search (`ALT` / Bidirectional), Real-World Routing & 8-Byte Compact Mode (`500K` Road Grid, `~2M` Arcs)
+
+| Capability (`1000 × 500` Road Grid, `taskset -c 2`) | `bpath-simd` | Baseline / Comparison | Gain |
+| --- | ---: | --- | --- |
+| **Full-Diagonal P2P (`0 → 499,999`) — `ALT(16)` / `Bi-ALT(16)`** | **`0.107 ms`** / `0.130 ms` | `petgraph`: `105.88 ms` · unidirectional `shortest_path` (`Dial2 u32`): `21.78 ms` | **`992×` vs. `petgraph` (`204×` vs. `uni`)** |
+| **Interior Corridor P2P (`300`-hop) — `ALT(16)` / `Bidirectional Dial2`** | **`0.488 ms`** / **`5.48 ms`** | `petgraph`: `55.51 ms` · unidirectional `shortest_path` (`Dial2 u32`): `11.74 ms` | **`114×` (`ALT`) / `10.1×` (`bidir` vs. `petgraph`)** |
+| **`CompactGraph` (`8 B/arc` SWAR `f32`) — Unbounded SSSP (`unif`)** | **`33.93 ms`** (`17.14 MiB`) | 64-bit `CsrGraph`: `45.77 ms` (`32.38 MiB`) | **`1.35×` faster & `-47.1%` CSR RAM** |
+| **`CompactGraph` (`8 B/arc` SWAR `f32`) — Unbounded SSSP (`int`)** | **`21.49 ms`** (`17.14 MiB`) | 64-bit `CsrGraph`: `21.15 ms` (`47.62 MiB` w/ `nbr_vw`) | **`-64.0%` RAM at parity speed** |
+| **`CompactGraph` Sublinear Sparse (`driving_distance_compact` / `shortest_path_compact`)** | **`0.021 ms`** (`1,826` settled) / **`21.03 ms`** | 64-bit `driving_distance`: `0.035 ms` · `petgraph` P2P: `105.88 ms` | **`1.67×` faster sparse isochrone at `-50%` arc RAM** |
+| **Urban `50`-hop FIFO Time-Dependent / Turn-Restricted P2P** | **`0.255 ms`** / **`0.552 ms`** | 24-hour periodic `PiecewiseLinearProfile` / zero-line-graph `TurnTable` | Sub-millisecond `#![no_std]` routing |
 
 ---
 
@@ -111,12 +122,55 @@ driving_distance(&mut ws, &g, &[0, 4], 3.5, &mut settled).unwrap();
 voronoi(&mut ws, &g, &[0, 4], f64::INFINITY, &mut settled).unwrap();
 ```
 
-### 2. Drop-In `petgraph` Adapter (`features = ["petgraph"]`)
+### 2. Goal-Directed `ALT`, FIFO Time-Dependent, Turn Restrictions & 8-Byte `CompactGraph`
+
+```rust
+use bpath_simd::{
+    shortest_path_alt, shortest_path_bidirectional_alt, shortest_path_compact,
+    shortest_path_time_dependent, shortest_path_with_turns, BiCsrGraph, CompactGraph,
+    CompactWorkspace, Landmarks, PiecewiseLinearProfile, TurnRule, TurnTable, Workspace,
+};
+
+let bi = BiCsrGraph::from_directed(5, [
+    (0, 1, 2.0), (1, 4, 2.0), (1, 2, 1.0), (2, 3, 1.0), (3, 1, 1.0),
+]).unwrap();
+let mut ws = Workspace::new();
+
+// 1. Precompute ALT landmarks & run goal-directed point-to-point queries
+let lm = Landmarks::build(&mut ws, &bi, 4).unwrap();
+let (d_alt, _) = shortest_path_alt(&mut ws, bi.forward(), &lm, 0, 4).unwrap().unwrap();
+let (d_bi, _) = shortest_path_bidirectional_alt(&mut ws, &bi, &lm, 0, 4).unwrap().unwrap();
+assert_eq!(d_alt, 4.0);
+assert_eq!(d_bi, 4.0);
+
+// 2. Edge-based turn restrictions (forbid direct 0 -> 1 -> 4 left turn; forces P-loop 0->1->2->3->1->4)
+let turns = TurnTable::new([TurnRule::forbidden(0, 1, 4)], f64::INFINITY).unwrap();
+let (d_turn, p_turn) = shortest_path_with_turns(&mut ws, bi.forward(), &turns, 0, 4).unwrap().unwrap();
+assert_eq!((d_turn, p_turn), (7.0, vec![0, 1, 2, 3, 1, 4]));
+
+// 3. Validated FIFO periodic time-dependent routing
+let rush = PiecewiseLinearProfile::new([(0.0, 2.0), (8.0, 6.0), (20.0, 2.0)], Some(24.0)).unwrap();
+let (arrival, _) = shortest_path_time_dependent(&mut ws, bi.forward(), 0, 4, 8.0, |ei, t| {
+    if ei == 0 { rush.eval(t) } else { bi.forward().edges()[ei].w }
+}).unwrap().unwrap();
+assert_eq!(arrival, 16.0);
+
+// 4. 8-byte/arc SWAR-packed f32 CompactGraph (50% less arc RAM)
+let cg = CompactGraph::from_csr(bi.forward()).unwrap();
+let mut cws = CompactWorkspace::new();
+let (dc, _) = shortest_path_compact(&mut cws, &cg, 0, 4).unwrap().unwrap();
+assert_eq!(dc, 4.0);
+```
+
+### 3. Drop-In `petgraph` Adapter (`features = ["petgraph"]`)
 
 Available identically in `bpath::petgraph_ext` and `bpath_simd::petgraph_ext`:
 
 ```rust
-use bpath_simd::petgraph_ext::{dijkstra_petgraph, driving_distance_petgraph};
+use bpath_simd::petgraph_ext::{
+    astar_petgraph, bi_csr_from_petgraph, dijkstra_petgraph, driving_distance_petgraph,
+    shortest_path_petgraph,
+};
 use petgraph::graph::DiGraph;
 
 let mut g = DiGraph::<(), f64>::new();
@@ -125,10 +179,13 @@ let b = g.add_node(());
 g.add_edge(a, b, 4.5);
 
 let dists = dijkstra_petgraph(&g, a, |e| *e.weight()).unwrap();
+let path = shortest_path_petgraph(&g, a, b, |e| *e.weight()).unwrap();
+let ast = astar_petgraph(&g, a, b, |e| *e.weight(), |_| 0.0).unwrap();
 let iso = driving_distance_petgraph(&g, &[a], 5.0, |e| *e.weight()).unwrap();
+let _bi = bi_csr_from_petgraph(&g, |e| *e.weight()).unwrap();
 ```
 
-### 3. Related Ecosystem Repositories
+### 4. Related Ecosystem Repositories
 
 - [`danalec/bpath`](https://github.com/danalec/bpath) — Upstream C99 reference implementation and Lean 4 formal proofs
 - [`danalec/bpath-pg`](https://github.com/danalec/bpath-pg) — C99 PGXS PostgreSQL extension with `pgRouting 4.0.3` benchmarks on `1.088M` road intersections

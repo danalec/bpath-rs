@@ -784,6 +784,126 @@ impl Radix16 {
         }
         None
     }
+
+    /// Pop the minimum-key unsettled vertex using a 4-byte settled-stamp predicate.
+    #[inline(always)]
+    pub fn pop_unsettled(
+        &mut self,
+        mut is_unsettled: impl FnMut(u32) -> bool,
+    ) -> Option<(u64, u32)> {
+        while let Some(e) = self.b0.pop() {
+            if is_unsettled(e.v) {
+                return Some((e.key, e.v));
+            }
+        }
+        while let Some(bidx) = self.pop_next_bucket_idx() {
+            // SAFETY: bidx < 256.
+            let len = unsafe { self.buckets.get_unchecked(bidx).len() };
+            if len == 0 {
+                continue;
+            }
+            if len == 1 {
+                let e = unsafe {
+                    self.buckets
+                        .get_unchecked_mut(bidx)
+                        .pop()
+                        .unwrap_unchecked()
+                };
+                if is_unsettled(e.v) {
+                    self.last = e.key;
+                    return Some((e.key, e.v));
+                }
+                continue;
+            }
+            let (min_k, max_k, min_idx, live) = unsafe {
+                let bk = self.buckets.get_unchecked_mut(bidx);
+                let ptr = bk.as_mut_ptr();
+                let mut min_k = u64::MAX;
+                let mut max_k = 0u64;
+                let mut min_idx = 0usize;
+                let mut live = 0usize;
+                let mut i = 0usize;
+                while i + 2 <= len {
+                    let e0 = *ptr.add(i);
+                    let e1 = *ptr.add(i + 1);
+                    let ok0 = is_unsettled(e0.v);
+                    let ok1 = is_unsettled(e1.v);
+                    if ok0 {
+                        *ptr.add(live) = e0;
+                        if e0.key < min_k {
+                            min_k = e0.key;
+                            min_idx = live;
+                        }
+                        if e0.key > max_k {
+                            max_k = e0.key;
+                        }
+                        live += 1;
+                    }
+                    if ok1 {
+                        *ptr.add(live) = e1;
+                        if e1.key < min_k {
+                            min_k = e1.key;
+                            min_idx = live;
+                        }
+                        if e1.key > max_k {
+                            max_k = e1.key;
+                        }
+                        live += 1;
+                    }
+                    i += 2;
+                }
+                while i < len {
+                    let e = *ptr.add(i);
+                    if is_unsettled(e.v) {
+                        *ptr.add(live) = e;
+                        if e.key < min_k {
+                            min_k = e.key;
+                            min_idx = live;
+                        }
+                        if e.key > max_k {
+                            max_k = e.key;
+                        }
+                        live += 1;
+                    }
+                    i += 1;
+                }
+                bk.set_len(0);
+                (min_k, max_k, min_idx, live)
+            };
+            if live == 0 {
+                continue;
+            }
+            self.last = min_k;
+            let chosen_v = unsafe { (*self.buckets.get_unchecked(bidx).as_ptr().add(min_idx)).v };
+            if live > 1 {
+                let rem = live - 1;
+                unsafe {
+                    let ptr = self.buckets.get_unchecked_mut(bidx).as_mut_ptr();
+                    *ptr.add(min_idx) = *ptr.add(rem);
+                    if min_k == max_k {
+                        let slice = core::slice::from_raw_parts(ptr, rem);
+                        self.b0.extend_from_slice(slice);
+                    } else {
+                        for j in 0..rem {
+                            let e = *ptr.add(j);
+                            if e.key == min_k {
+                                fast_vec_push(&mut self.b0, e);
+                            } else {
+                                let bsr = 63 - (e.key ^ min_k).leading_zeros();
+                                let lvl = ((bsr >> 2) as usize) & 15;
+                                let dig = ((e.key >> (lvl << 2)) & 0xF) as usize;
+                                let nb = (lvl << 4) | dig;
+                                *self.occ.get_unchecked_mut(nb >> 6) |= 1u64 << (nb & 63);
+                                fast_vec_push(self.buckets.get_unchecked_mut(nb), e);
+                            }
+                        }
+                    }
+                }
+            }
+            return Some((min_k, chosen_v));
+        }
+        None
+    }
 }
 
 pub(crate) struct Radix2 {
