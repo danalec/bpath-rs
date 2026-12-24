@@ -1,0 +1,839 @@
+use alloc::{boxed::Box, vec::Vec};
+
+pub(crate) const DIAL_RING_CAP: usize = 1 << 20;
+pub(crate) const DIAL_MIN_RING: usize = 64;
+pub(crate) const DIAL_SCALE_DEFAULT: u64 = 1000;
+
+pub(crate) const K_SCALAR: u8 = 0;
+pub(crate) const K_SWAR: u8 = 1;
+pub(crate) const K_SWAR_PIPE: u8 = 2;
+pub(crate) const K_SIMD128: u8 = 3;
+
+#[cold]
+#[inline(never)]
+fn push_grow<T>(v: &mut Vec<T>, item: T) {
+    v.reserve(v.len().max(16));
+    v.push(item);
+}
+
+#[inline(always)]
+pub(crate) fn fast_vec_push<T>(v: &mut Vec<T>, item: T) {
+    let len = v.len();
+    if len < v.capacity() {
+        unsafe {
+            v.as_mut_ptr().add(len).write(item);
+            v.set_len(len + 1);
+        }
+    } else {
+        push_grow(v, item);
+    }
+}
+
+#[inline]
+pub(crate) fn dial_ring_size_for(max_w: f64, scale: u64) -> Option<usize> {
+    let q = max_w * (scale as f64);
+    if !q.is_finite() || q < 0.0 || q >= (DIAL_RING_CAP - 1) as f64 {
+        return None;
+    }
+    let need = (q as usize) + 2;
+    let mut r = DIAL_MIN_RING;
+    while r < need {
+        r <<= 1;
+    }
+    (r <= DIAL_RING_CAP).then_some(r)
+}
+
+#[inline(always)]
+pub(crate) fn f64_to_ord64(x: f64) -> u64 {
+    let u = (x + 0.0).to_bits();
+    u ^ (((u as i64) >> 63) as u64 | (1u64 << 63))
+}
+
+#[inline(always)]
+pub(crate) fn ord64_to_f64(o: u64) -> f64 {
+    f64::from_bits(o ^ (((!(o as i64)) >> 63) as u64 | (1u64 << 63)))
+}
+
+#[derive(Default)]
+pub(crate) struct Heap4 {
+    d: Vec<f64>,
+    v: Vec<u32>,
+}
+
+impl Heap4 {
+    #[inline]
+    pub fn clear(&mut self) {
+        self.d.clear();
+        self.v.clear();
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, dist: f64, node: u32) {
+        let mut idx = self.d.len();
+        self.d.push(dist);
+        self.v.push(node);
+        unsafe {
+            while idx > 0 {
+                let p = (idx - 1) >> 2;
+                let pd = *self.d.get_unchecked(p);
+                if pd <= dist {
+                    break;
+                }
+                *self.d.get_unchecked_mut(idx) = pd;
+                *self.v.get_unchecked_mut(idx) = *self.v.get_unchecked(p);
+                idx = p;
+            }
+            *self.d.get_unchecked_mut(idx) = dist;
+            *self.v.get_unchecked_mut(idx) = node;
+        }
+    }
+
+    #[inline(always)]
+    pub fn pop<const K: u8>(&mut self) -> Option<(f64, u32)> {
+        if self.d.is_empty() {
+            return None;
+        }
+        unsafe {
+            let min_d = *self.d.get_unchecked(0);
+            let min_v = *self.v.get_unchecked(0);
+            let last_d = self.d.pop().unwrap_unchecked();
+            let last_v = self.v.pop().unwrap_unchecked();
+            let nlen = self.d.len();
+            if nlen > 0 {
+                let mut idx = 0usize;
+                let dp = self.d.as_mut_ptr();
+                let vp = self.v.as_mut_ptr();
+                while (idx << 2) + 1 < nlen {
+                    let c1 = (idx << 2) + 1;
+                    let (best, best_d) = if c1 + 3 < nlen {
+                        if K == K_SCALAR {
+                            let mut b = c1;
+                            let mut bd = *dp.add(c1);
+                            for off in 1..4 {
+                                let cd = *dp.add(c1 + off);
+                                if cd < bd {
+                                    bd = cd;
+                                    b = c1 + off;
+                                }
+                            }
+                            (b, bd)
+                        } else if K == K_SIMD128 {
+                            Self::min4_simd128(dp.add(c1), c1)
+                        } else {
+                            let (d0, d1, d2, d3) = (
+                                *dp.add(c1),
+                                *dp.add(c1 + 1),
+                                *dp.add(c1 + 2),
+                                *dp.add(c1 + 3),
+                            );
+                            let (b01, m01) = if d1 < d0 { (c1 + 1, d1) } else { (c1, d0) };
+                            let (b23, m23) = if d3 < d2 { (c1 + 3, d3) } else { (c1 + 2, d2) };
+                            if m23 < m01 {
+                                (b23, m23)
+                            } else {
+                                (b01, m01)
+                            }
+                        }
+                    } else {
+                        let mut b = c1;
+                        let mut bd = *dp.add(c1);
+                        let mut j = c1 + 1;
+                        while j < nlen {
+                            let cd = *dp.add(j);
+                            if cd < bd {
+                                bd = cd;
+                                b = j;
+                            }
+                            j += 1;
+                        }
+                        (b, bd)
+                    };
+                    if last_d <= best_d {
+                        break;
+                    }
+                    *dp.add(idx) = best_d;
+                    *vp.add(idx) = *vp.add(best);
+                    idx = best;
+                }
+                *dp.add(idx) = last_d;
+                *vp.add(idx) = last_v;
+            }
+            Some((min_d, min_v))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn min4_simd128(ptr: *const f64, c1: usize) -> (usize, f64) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            use core::arch::x86_64::*;
+            unsafe {
+                let v01 = _mm_loadu_pd(ptr);
+                let v23 = _mm_loadu_pd(ptr.add(2));
+                let m02 = _mm_min_pd(v01, v23);
+                let m = _mm_min_sd(m02, _mm_unpackhi_pd(m02, m02));
+                let min_val = _mm_cvtsd_f64(m);
+                let bcast = _mm_unpacklo_pd(m, m);
+                let mask = (_mm_movemask_pd(_mm_cmpeq_pd(v01, bcast)) as u32)
+                    | ((_mm_movemask_pd(_mm_cmpeq_pd(v23, bcast)) as u32) << 2);
+                return (c1 + ((mask.trailing_zeros() as usize) & 3), min_val);
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use core::arch::aarch64::*;
+            unsafe {
+                let v01 = vld1q_f64(ptr);
+                let v23 = vld1q_f64(ptr.add(2));
+                let min_val = vminvq_f64(vminq_f64(v01, v23));
+                let bcast = vdupq_n_f64(min_val);
+                let c01 = vceqq_f64(v01, bcast);
+                let c23 = vceqq_f64(v23, bcast);
+                let mask = ((vgetq_lane_u64::<0>(c01) & 1) as u32)
+                    | (((vgetq_lane_u64::<1>(c01) & 1) as u32) << 1)
+                    | (((vgetq_lane_u64::<0>(c23) & 1) as u32) << 2)
+                    | (((vgetq_lane_u64::<1>(c23) & 1) as u32) << 3);
+                return (c1 + ((mask.trailing_zeros() as usize) & 3), min_val);
+            }
+        }
+        #[allow(unreachable_code)]
+        unsafe {
+            let (d0, d1, d2, d3) = (*ptr, *ptr.add(1), *ptr.add(2), *ptr.add(3));
+            let (b01, m01) = if d1 < d0 { (c1 + 1, d1) } else { (c1, d0) };
+            let (b23, m23) = if d3 < d2 { (c1 + 3, d3) } else { (c1 + 2, d2) };
+            if m23 < m01 {
+                (b23, m23)
+            } else {
+                (b01, m01)
+            }
+        }
+    }
+}
+
+pub(crate) struct Dial2 {
+    ring_size: usize,
+    ring_mask: usize,
+    occ0_words: usize,
+    occ1_words: usize,
+    occ0: Vec<u64>,
+    occ1: [u64; 256],
+    occ2: [u64; 4],
+    bucket_head: Vec<u32>,
+    bucket_q: Vec<u64>,
+    // Packed `(next_u32 << 32) | node_u32`; index 0 is NIL.
+    pushes: Vec<u64>,
+    push_cnt: u32,
+    free_head: u32,
+    pub(crate) live: u32,
+    pub(crate) cur_q: u64,
+}
+
+impl Default for Dial2 {
+    fn default() -> Self {
+        Self {
+            ring_size: 0,
+            ring_mask: 0,
+            occ0_words: 0,
+            occ1_words: 0,
+            occ0: Vec::new(),
+            occ1: [0; 256],
+            occ2: [0; 4],
+            bucket_head: Vec::new(),
+            bucket_q: Vec::new(),
+            pushes: Vec::new(),
+            push_cnt: 1,
+            free_head: 0,
+            live: 0,
+            cur_q: 0,
+        }
+    }
+}
+
+impl Dial2 {
+    pub fn prepare(&mut self, ring_size: usize, init_reserve: usize) {
+        debug_assert!(ring_size >= DIAL_MIN_RING && ring_size.is_power_of_two());
+        if self.live != 0 || (self.occ2[0] | self.occ2[1] | self.occ2[2] | self.occ2[3]) != 0 {
+            self.cleanup();
+        }
+        let need_occ0 = ring_size >> 6;
+        if self.bucket_head.len() < ring_size {
+            self.bucket_head.resize(ring_size, 0);
+            self.bucket_q.resize(ring_size, 0);
+            self.occ0.resize(need_occ0, 0);
+        }
+        let want = init_reserve.max(256) + 1;
+        if self.pushes.is_empty() {
+            self.pushes = Vec::with_capacity(want);
+            self.pushes.push(0);
+        } else if self.pushes.capacity() < want {
+            self.pushes.reserve(want - self.pushes.len());
+        }
+        self.ring_size = ring_size;
+        self.ring_mask = ring_size - 1;
+        self.occ0_words = need_occ0;
+        self.occ1_words = (need_occ0 + 63) >> 6;
+        self.push_cnt = 1;
+        self.free_head = 0;
+        self.live = 0;
+        self.pushes.truncate(1);
+    }
+
+    pub fn cleanup(&mut self) {
+        for g2 in 0..4 {
+            let mut m2 = self.occ2[g2];
+            self.occ2[g2] = 0;
+            while m2 != 0 {
+                let b2 = m2.trailing_zeros() as usize;
+                m2 &= m2 - 1;
+                let w1_idx = (g2 << 6) | b2;
+                let mut m1 = self.occ1[w1_idx];
+                self.occ1[w1_idx] = 0;
+                while m1 != 0 {
+                    let b1 = m1.trailing_zeros() as usize;
+                    m1 &= m1 - 1;
+                    let w0_idx = (w1_idx << 6) | b1;
+                    if w0_idx < self.occ0.len() {
+                        let mut m0 = self.occ0[w0_idx];
+                        self.occ0[w0_idx] = 0;
+                        while m0 != 0 {
+                            let b0 = m0.trailing_zeros() as usize;
+                            m0 &= m0 - 1;
+                            let slot = (w0_idx << 6) | b0;
+                            if slot < self.bucket_head.len() {
+                                self.bucket_head[slot] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.live = 0;
+        self.free_head = 0;
+        self.push_cnt = 1;
+        if !self.pushes.is_empty() {
+            self.pushes.truncate(1);
+        }
+    }
+
+    #[inline(always)]
+    pub fn ring_mask(&self) -> usize {
+        self.ring_mask
+    }
+
+    #[inline(always)]
+    pub fn try_push(&mut self, node: u32, q: u64) -> bool {
+        if q < self.cur_q || q - self.cur_q > self.ring_mask as u64 {
+            return false;
+        }
+        self.push_unchecked(node, q);
+        true
+    }
+
+    #[inline(always)]
+    pub fn push_unchecked(&mut self, node: u32, q: u64) {
+        let b = (q as usize) & self.ring_mask;
+        unsafe {
+            let prev = *self.bucket_head.get_unchecked(b);
+            let packed = ((prev as u64) << 32) | (node as u64);
+            let idx = if self.free_head != 0 {
+                let fh = self.free_head;
+                let entry = *self.pushes.get_unchecked(fh as usize);
+                self.free_head = (entry >> 32) as u32;
+                *self.pushes.get_unchecked_mut(fh as usize) = packed;
+                fh
+            } else {
+                let id = self.push_cnt;
+                self.push_cnt = id + 1;
+                fast_vec_push(&mut self.pushes, packed);
+                id
+            };
+            if prev == 0 {
+                *self.bucket_q.get_unchecked_mut(b) = q;
+                let w0 = b >> 6;
+                *self.occ0.get_unchecked_mut(w0) |= 1u64 << (b & 63);
+                let w1 = w0 >> 6;
+                *self.occ1.get_unchecked_mut(w1) |= 1u64 << (w0 & 63);
+                *self.occ2.get_unchecked_mut(w1 >> 6) |= 1u64 << (w1 & 63);
+            }
+            *self.bucket_head.get_unchecked_mut(b) = idx;
+            self.live += 1;
+        }
+    }
+
+    #[inline(always)]
+    pub fn pop_slot(&mut self, b: usize) -> Option<u32> {
+        unsafe {
+            let head_ptr = self.bucket_head.get_unchecked_mut(b);
+            let p = *head_ptr;
+            if p == 0 {
+                return None;
+            }
+            let entry = *self.pushes.get_unchecked(p as usize);
+            *head_ptr = (entry >> 32) as u32;
+            *self.pushes.get_unchecked_mut(p as usize) = (self.free_head as u64) << 32;
+            self.free_head = p;
+            self.live -= 1;
+            Some(entry as u32)
+        }
+    }
+
+    #[inline(always)]
+    pub fn clear_slot_occ(&mut self, b: usize) {
+        unsafe {
+            let w0 = b >> 6;
+            let m0 = *self.occ0.get_unchecked(w0) & !(1u64 << (b & 63));
+            *self.occ0.get_unchecked_mut(w0) = m0;
+            if m0 == 0 {
+                let w1 = w0 >> 6;
+                let m1 = *self.occ1.get_unchecked(w1) & !(1u64 << (w0 & 63));
+                *self.occ1.get_unchecked_mut(w1) = m1;
+                if m1 == 0 {
+                    *self.occ2.get_unchecked_mut(w1 >> 6) &= !(1u64 << (w1 & 63));
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn next_occupied_q<const K: u8>(&self, b: usize) -> Option<u64> {
+        if self.live == 0 {
+            return None;
+        }
+        let bit = b & 63;
+        let w0_idx = b >> 6;
+        let rem0 = unsafe {
+            if bit < 63 {
+                *self.occ0.get_unchecked(w0_idx) & (!0u64 << (bit + 1))
+            } else {
+                0
+            }
+        };
+        if rem0 != 0 {
+            let nb = (w0_idx << 6) | (rem0.trailing_zeros() as usize);
+            return Some(unsafe { *self.bucket_q.get_unchecked(nb) });
+        }
+
+        if K != K_SCALAR && self.occ1_words == 1 {
+            let o1 = self.occ1[0];
+            if o1 == 0 {
+                return None;
+            }
+            let hi = if w0_idx < 63 {
+                o1 & (!0u64 << (w0_idx + 1))
+            } else {
+                0
+            };
+            let next_w0 = (if hi != 0 { hi } else { o1 }).trailing_zeros() as usize;
+            let ww = unsafe { *self.occ0.get_unchecked(next_w0) };
+            let nb = (next_w0 << 6) | (ww.trailing_zeros() as usize);
+            return Some(unsafe { *self.bucket_q.get_unchecked(nb) });
+        }
+
+        if K == K_SCALAR {
+            let w1 = w0_idx >> 6;
+            let b1 = w0_idx & 63;
+            let nw1 = self.occ1_words;
+            for turn in 0..=nw1 {
+                let mut j = w1 + turn;
+                if j >= nw1 {
+                    j -= nw1;
+                }
+                let mut s = unsafe { *self.occ1.get_unchecked(j) };
+                if turn == 0 {
+                    s = if b1 < 63 { s & (!0u64 << (b1 + 1)) } else { 0 };
+                }
+                if s != 0 {
+                    let wi = (j << 6) | (s.trailing_zeros() as usize);
+                    let ww = unsafe { *self.occ0.get_unchecked(wi) };
+                    let nb = (wi << 6) | (ww.trailing_zeros() as usize);
+                    return Some(unsafe { *self.bucket_q.get_unchecked(nb) });
+                }
+            }
+            None
+        } else {
+            let w1 = w0_idx >> 6;
+            let b1 = w0_idx & 63;
+            let rem1 = unsafe {
+                if b1 < 63 {
+                    *self.occ1.get_unchecked(w1) & (!0u64 << (b1 + 1))
+                } else {
+                    0
+                }
+            };
+            if rem1 != 0 {
+                let wi = (w1 << 6) | (rem1.trailing_zeros() as usize);
+                let ww = unsafe { *self.occ0.get_unchecked(wi) };
+                let nb = (wi << 6) | (ww.trailing_zeros() as usize);
+                return Some(unsafe { *self.bucket_q.get_unchecked(nb) });
+            }
+            let g2 = w1 >> 6;
+            let b2 = w1 & 63;
+            let rem2 = if b2 < 63 {
+                self.occ2[g2] & (!0u64 << (b2 + 1))
+            } else {
+                0
+            };
+            let target_w1 = if rem2 != 0 {
+                (g2 << 6) | (rem2.trailing_zeros() as usize)
+            } else {
+                let mut found_g = None;
+                for step in 1..=4 {
+                    let ng = (g2 + step) & 3;
+                    if self.occ2[ng] != 0 {
+                        found_g = Some((ng << 6) | (self.occ2[ng].trailing_zeros() as usize));
+                        break;
+                    }
+                }
+                found_g.unwrap_or((g2 << 6) | (self.occ2[g2].trailing_zeros() as usize))
+            };
+            let s1 = unsafe { *self.occ1.get_unchecked(target_w1) };
+            if s1 == 0 {
+                return None;
+            }
+            let wi = (target_w1 << 6) | (s1.trailing_zeros() as usize);
+            let ww = unsafe { *self.occ0.get_unchecked(wi) };
+            let nb = (wi << 6) | (ww.trailing_zeros() as usize);
+            Some(unsafe { *self.bucket_q.get_unchecked(nb) })
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct RadixEnt {
+    pub key: u64,
+    pub v: u32,
+}
+
+pub(crate) struct Radix16 {
+    pub last: u64,
+    occ: [u64; 4],
+    b0: Vec<RadixEnt>,
+    buckets: Box<[Vec<RadixEnt>; 256]>,
+}
+
+impl Default for Radix16 {
+    fn default() -> Self {
+        let v: Vec<Vec<RadixEnt>> = (0..256).map(|_| Vec::new()).collect();
+        let buckets = v
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        Self {
+            last: 0,
+            occ: [0; 4],
+            b0: Vec::new(),
+            buckets,
+        }
+    }
+}
+
+impl Radix16 {
+    pub fn clear(&mut self, init_last: u64) {
+        self.b0.clear();
+        for w in 0..4 {
+            let mut m = self.occ[w];
+            self.occ[w] = 0;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                self.buckets[(w << 6) | bit].clear();
+            }
+        }
+        self.last = init_last;
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, key: u64, v: u32) {
+        debug_assert!(key >= self.last);
+        let e = RadixEnt { key, v };
+        if key == self.last {
+            fast_vec_push(&mut self.b0, e);
+            return;
+        }
+        let bsr = 63 - (key ^ self.last).leading_zeros();
+        let lvl = ((bsr >> 2) as usize) & 15;
+        let dig = ((key >> (lvl << 2)) & 0xF) as usize;
+        let bidx = (lvl << 4) | dig;
+        unsafe {
+            *self.occ.get_unchecked_mut(bidx >> 6) |= 1u64 << (bidx & 63);
+            fast_vec_push(self.buckets.get_unchecked_mut(bidx), e);
+        }
+    }
+
+    #[inline(always)]
+    fn pop_next_bucket_idx(&mut self) -> Option<usize> {
+        for (w, occ) in self.occ.iter_mut().enumerate() {
+            if *occ != 0 {
+                let b = occ.trailing_zeros() as usize;
+                *occ &= *occ - 1;
+                return Some((w << 6) | b);
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub fn pop_live<const K: u8>(
+        &mut self,
+        mut cur_key_of: impl FnMut(u32) -> u64,
+    ) -> Option<(u64, u32)> {
+        self.pop_if::<K>(|k, v| k == cur_key_of(v))
+    }
+
+    #[inline(always)]
+    pub fn pop_unsettled(
+        &mut self,
+        mut is_unsettled: impl FnMut(u32) -> bool,
+    ) -> Option<(u64, u32)> {
+        self.pop_if::<K_SWAR_PIPE>(|_, v| is_unsettled(v))
+    }
+
+    #[inline(always)]
+    fn pop_if<const K: u8>(
+        &mut self,
+        mut keep: impl FnMut(u64, u32) -> bool,
+    ) -> Option<(u64, u32)> {
+        while let Some(e) = self.b0.pop() {
+            if keep(e.key, e.v) {
+                return Some((e.key, e.v));
+            }
+        }
+        while let Some(bidx) = self.pop_next_bucket_idx() {
+            let len = unsafe { self.buckets.get_unchecked(bidx).len() };
+            if len == 0 {
+                continue;
+            }
+            if len == 1 {
+                let e = unsafe {
+                    self.buckets
+                        .get_unchecked_mut(bidx)
+                        .pop()
+                        .unwrap_unchecked()
+                };
+                if keep(e.key, e.v) {
+                    self.last = e.key;
+                    return Some((e.key, e.v));
+                }
+                continue;
+            }
+            let (min_k, max_k, min_idx, live) = unsafe {
+                let bk = self.buckets.get_unchecked_mut(bidx);
+                let ptr = bk.as_mut_ptr();
+                let mut min_k = u64::MAX;
+                let mut max_k = 0u64;
+                let mut min_idx = 0usize;
+                let mut live = 0usize;
+                let mut i = 0usize;
+                macro_rules! record {
+                    ($e:expr) => {{
+                        let e = $e;
+                        *ptr.add(live) = e;
+                        if e.key < min_k {
+                            min_k = e.key;
+                            min_idx = live;
+                        }
+                        if e.key > max_k {
+                            max_k = e.key;
+                        }
+                        live += 1;
+                    }};
+                }
+                if K == K_SWAR_PIPE || K == K_SIMD128 {
+                    while i + 2 <= len {
+                        let e0 = *ptr.add(i);
+                        let e1 = *ptr.add(i + 1);
+                        let ok0 = keep(e0.key, e0.v);
+                        let ok1 = keep(e1.key, e1.v);
+                        if ok0 {
+                            record!(e0);
+                        }
+                        if ok1 {
+                            record!(e1);
+                        }
+                        i += 2;
+                    }
+                }
+                while i < len {
+                    let e = *ptr.add(i);
+                    if keep(e.key, e.v) {
+                        record!(e);
+                    }
+                    i += 1;
+                }
+                bk.set_len(0);
+                (min_k, max_k, min_idx, live)
+            };
+            if live == 0 {
+                continue;
+            }
+            self.last = min_k;
+            let chosen_v = unsafe { (*self.buckets.get_unchecked(bidx).as_ptr().add(min_idx)).v };
+            if live > 1 {
+                let rem = live - 1;
+                unsafe {
+                    let ptr = self.buckets.get_unchecked_mut(bidx).as_mut_ptr();
+                    *ptr.add(min_idx) = *ptr.add(rem);
+                    if min_k == max_k {
+                        self.b0
+                            .extend_from_slice(core::slice::from_raw_parts(ptr, rem));
+                    } else {
+                        for j in 0..rem {
+                            let e = *ptr.add(j);
+                            if e.key == min_k {
+                                fast_vec_push(&mut self.b0, e);
+                            } else {
+                                let bsr = 63 - (e.key ^ min_k).leading_zeros();
+                                let lvl = ((bsr >> 2) as usize) & 15;
+                                let dig = ((e.key >> (lvl << 2)) & 0xF) as usize;
+                                let nb = (lvl << 4) | dig;
+                                *self.occ.get_unchecked_mut(nb >> 6) |= 1u64 << (nb & 63);
+                                fast_vec_push(self.buckets.get_unchecked_mut(nb), e);
+                            }
+                        }
+                    }
+                }
+            }
+            return Some((min_k, chosen_v));
+        }
+        None
+    }
+}
+
+pub(crate) struct Radix2 {
+    pub last: u64,
+    nonempty: u64,
+    b0: Vec<RadixEnt>,
+    buckets: Box<[Vec<RadixEnt>; 64]>,
+}
+
+impl Default for Radix2 {
+    fn default() -> Self {
+        let v: Vec<Vec<RadixEnt>> = (0..64).map(|_| Vec::new()).collect();
+        let buckets = v
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        Self {
+            last: 0,
+            nonempty: 0,
+            b0: Vec::new(),
+            buckets,
+        }
+    }
+}
+
+impl Radix2 {
+    pub fn clear(&mut self, init_last: u64) {
+        self.b0.clear();
+        let mut m = self.nonempty;
+        self.nonempty = 0;
+        while m != 0 {
+            let bit = m.trailing_zeros() as usize;
+            m &= m - 1;
+            self.buckets[bit].clear();
+        }
+        self.last = init_last;
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, key: u64, v: u32) {
+        debug_assert!(key >= self.last);
+        let e = RadixEnt { key, v };
+        if key == self.last {
+            fast_vec_push(&mut self.b0, e);
+            return;
+        }
+        let bit = ((63 - (key ^ self.last).leading_zeros()) as usize) & 63;
+        self.nonempty |= 1u64 << bit;
+        unsafe {
+            fast_vec_push(self.buckets.get_unchecked_mut(bit), e);
+        }
+    }
+
+    #[inline(always)]
+    pub fn pop_live<const K: u8>(
+        &mut self,
+        mut cur_key_of: impl FnMut(u32) -> u64,
+    ) -> Option<(u64, u32)> {
+        while let Some(e) = self.b0.pop() {
+            if e.key == cur_key_of(e.v) {
+                return Some((e.key, e.v));
+            }
+        }
+        while self.nonempty != 0 {
+            let bidx = self.nonempty.trailing_zeros() as usize;
+            self.nonempty &= self.nonempty - 1;
+            let len = unsafe { self.buckets.get_unchecked(bidx).len() };
+            if len == 0 {
+                continue;
+            }
+            if len == 1 {
+                let e = unsafe {
+                    self.buckets
+                        .get_unchecked_mut(bidx)
+                        .pop()
+                        .unwrap_unchecked()
+                };
+                if e.key == cur_key_of(e.v) {
+                    self.last = e.key;
+                    return Some((e.key, e.v));
+                }
+                continue;
+            }
+            let (min_k, max_k, min_idx, live) = unsafe {
+                let bk = self.buckets.get_unchecked_mut(bidx);
+                let ptr = bk.as_mut_ptr();
+                let mut min_k = u64::MAX;
+                let mut max_k = 0u64;
+                let mut min_idx = 0usize;
+                let mut live = 0usize;
+                for i in 0..len {
+                    let e = *ptr.add(i);
+                    if e.key == cur_key_of(e.v) {
+                        *ptr.add(live) = e;
+                        if e.key < min_k {
+                            min_k = e.key;
+                            min_idx = live;
+                        }
+                        if e.key > max_k {
+                            max_k = e.key;
+                        }
+                        live += 1;
+                    }
+                }
+                bk.set_len(0);
+                (min_k, max_k, min_idx, live)
+            };
+            if live == 0 {
+                continue;
+            }
+            self.last = min_k;
+            let chosen_v = unsafe { (*self.buckets.get_unchecked(bidx).as_ptr().add(min_idx)).v };
+            if live > 1 {
+                let rem = live - 1;
+                unsafe {
+                    let ptr = self.buckets.get_unchecked_mut(bidx).as_mut_ptr();
+                    *ptr.add(min_idx) = *ptr.add(rem);
+                    if min_k == max_k {
+                        self.b0
+                            .extend_from_slice(core::slice::from_raw_parts(ptr, rem));
+                    } else {
+                        for j in 0..rem {
+                            let e = *ptr.add(j);
+                            if e.key == min_k {
+                                fast_vec_push(&mut self.b0, e);
+                            } else {
+                                let bit = ((63 - (e.key ^ min_k).leading_zeros()) as usize) & 63;
+                                self.nonempty |= 1u64 << bit;
+                                fast_vec_push(self.buckets.get_unchecked_mut(bit), e);
+                            }
+                        }
+                    }
+                }
+            }
+            return Some((min_k, chosen_v));
+        }
+        None
+    }
+}

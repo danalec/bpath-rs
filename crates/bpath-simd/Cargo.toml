@@ -1,0 +1,32 @@
+[package]
+name = "bpath-simd"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/bpath-simd"
+description = "Runtime SIMD auto-detecting variant of bpath (AVX-512 -> AVX2 -> SSE2/NEON -> SWAR): exact #![no_std] shortest paths, ALT/bidirectional search, FIFO time-dependent & turn routing, 8B/arc f32 mode"
+keywords = ["shortest-path", "dijkstra", "astar", "graph", "simd"]
+categories = ["algorithms", "data-structures", "no-std", "science"]
+readme = "../../README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["std"]
+std = []
+petgraph = ["std", "dep:petgraph"]
+
+[dependencies]
+petgraph = { version = "0.8", optional = true }
+
+[dev-dependencies]
+petgraph = "0.8"
+
+[[bench]]
+name = "vs_petgraph"
+harness = false
