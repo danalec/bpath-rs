@@ -1,0 +1,32 @@
+[package]
+name = "bpath"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/bpath"
+description = "Span-independent, exact #![no_std] shortest-path engine: Dial ring, IEEE-754 Radix Heap, ALT/bidirectional search, FIFO time-dependent & turn routing, and 8-byte/arc f32 compact mode"
+keywords = ["shortest-path", "dijkstra", "astar", "graph", "no-std"]
+categories = ["algorithms", "data-structures", "no-std", "science"]
+readme = "../../README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["std"]
+std = []
+petgraph = ["std", "dep:petgraph"]
+
+[dependencies]
+petgraph = { version = "0.8", optional = true }
+
+[dev-dependencies]
+petgraph = "0.8"
+
+[[bench]]
+name = "vs_petgraph"
+harness = false
